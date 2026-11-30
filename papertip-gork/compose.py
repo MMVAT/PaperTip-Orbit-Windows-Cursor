@@ -235,7 +235,7 @@ def source_chroma(rgb):
 
 
 def companion_layer(frame, mask, compact, edge_color, soft_edge=False, pixels=64, outline_percent=100,
-                    centered=False, colors=None):
+                    centered=False, colors=None, inner_width=100, inner_color=None):
     # Reconstruct coverage before placing a round stroke. A max filter on
     # the small final bitmap gives diagonal edges a visibly square shoulder.
     scale = 6
@@ -301,7 +301,27 @@ def companion_layer(frame, mask, compact, edge_color, soft_edge=False, pixels=64
         else:
             inset = ImageChops.darker(body_alpha, ImageChops.subtract(alpha, interior))
             subject.putalpha(ImageChops.subtract(alpha, inset.point(lambda v: round(.38 * v))))
+        fill_alpha = subject.getchannel("A")
         edge.alpha_composite(subject)
+        if inner_width != 100 or inner_color:
+            # Change only the mix of ink and fill inside the existing contour.
+            # Keep the composited silhouette (and its antialiasing) intact.
+            if inner_width == 0:
+                mix = fill_alpha.point(lambda a: 255 if a >= 128 else 0)
+            elif inner_width < 100:
+                mix = fill_alpha.point(lambda a: round(127.5 + (a - 127.5) * 100 / inner_width))
+            elif inner_width > 100:
+                mix = fill_alpha.filter(ImageFilter.GaussianBlur(radius * (inner_width - 100) / 100))
+            else:
+                mix = fill_alpha
+            ink = Image.new("RGB", target, edge_color)
+            rim = Image.composite(subject.convert("RGB"), ink, mix)
+            if inner_color and inner_width:
+                # Use the chosen color at the midpoint and fade into both neighbors.
+                middle = mix.point(lambda a: min(255, 2 * min(a, 255 - a)))
+                rim.paste(inner_color, (0, 0, *target), middle)
+            rim.putalpha(edge.getchannel("A"))
+            edge = Image.composite(rim, edge, body_alpha)
         subject = edge
     result = Image.new("RGBA", (64 * scale, 64 * scale))
     result.alpha_composite(subject, (position[0] * scale, position[1] * scale))
