@@ -15,7 +15,7 @@ from tkinter import colorchooser, messagebox, ttk
 from PIL import Image, ImageTk
 
 from compose import (Animation, BADGES, CURSORS, GRAPHITE, PAPER, PRODUCT, SOURCES, color_companion,
-                     companion_layer, main_glyph, original_pointer_mask, resize)
+                     companion_layer, main_glyph, original_pointer_mask, read_motion, resize)
 from check_scheme import check_scheme
 from customize import MAX_PERCENT, MIN_PERCENT, activate, canvas_size, scheme_files
 
@@ -52,8 +52,11 @@ class Settings:
     bot_y: int = 0
     pointer_outline: int = 100
     bot_outline: int = 100
+    text_outline: bool = False
 
     def __post_init__(self):
+        if type(self.text_outline) is not bool:
+            raise ValueError("文本选择描边须为开启或关闭。")
         for size in (self.pointer_size, self.bot_size):
             if type(size) is not int or not MIN_PERCENT <= size <= MAX_PERCENT:
                 raise ValueError("大小须在 80% 至 200% 之间。")
@@ -91,8 +94,10 @@ class Layout:
         glyph_pixels = round(64 * settings.pointer_size / 100)
         self.compact = cursor.role not in ("Arrow", "AppStarting", *BADGES)
         self.mask = None if cursor.role == "Wait" else mask
+        use_outline = cursor.role != "IBeam" or settings.text_outline
+        self.bot_outline = settings.bot_outline if use_outline else 0
         self.glyph = main_glyph(cursor, settings.pointer_fill, settings.pointer_edge, glyph_pixels,
-                                outline_percent=settings.pointer_outline)
+                                outline_percent=settings.pointer_outline if use_outline else 0)
         # The two transparent layers share an anchor just under the notch (or
         # near the working glyph). Scaling one layer around it keeps both in bounds.
         anchor = (26, 39) if not self.compact else (43, 44)
@@ -115,7 +120,7 @@ class Layout:
         s = self.settings
         subject = color_companion(source, s.bot_fill, s.eyes)
         bot = companion_layer(subject, self.mask, self.compact, s.bot_edge, pixels=self.bot_pixels,
-                              outline_percent=s.bot_outline)
+                              outline_percent=self.bot_outline)
         result = Image.new("RGBA", (self.grid, self.grid))
         result.alpha_composite(bot, self.bot_xy)
         if self.glyph is not None:
@@ -137,10 +142,10 @@ def make_variant(settings, progress, source=MOTIONS, library=LIBRARY):
             progress(f"正在生成 {idx}/17 · {cursor.name}")
             motion_name = SOURCES[cursor.role]
             if motion_name not in selected:
-                original = Animation.read(source / (motion_name + ".ani"))
+                original = read_motion(source, cursor.role)
                 if cursor.role == "Arrow":
                     mask = original_pointer_mask(original.frames[0])
-                if cursor.role not in ("AppStarting", "Wait"):
+                if cursor.role not in ("AppStarting", "Wait", "IBeam"):
                     original = original.share_similar_frames(128 if cursor.role == "Arrow" else 18)
                 selected[motion_name] = original
             motion = selected[motion_name]
@@ -169,7 +174,10 @@ class Editor:
         self.root = root
         root.title(f"{PRODUCT} · 光标调节器")
         self.settings = last_settings()
-        self.motion = Animation.read(MOTIONS / "normal-cycle.ani")
+        self.preview_roles = {c.role: c for c in CURSORS if c.role in ("Arrow", "IBeam")}
+        self.preview_motions = {role: read_motion(MOTIONS, role) for role in self.preview_roles}
+        self.preview_role = tk.StringVar(value="Arrow")
+        self.motion = self.preview_motions["Arrow"]
         self.mask = original_pointer_mask(self.motion.frames[0])
         self.events = Queue()
         self.busy = False
@@ -184,6 +192,17 @@ class Editor:
         self.canvas = tk.Canvas(box, width=520, height=182, highlightthickness=0)
         self.canvas.pack(fill="x")
         self.canvas.bind("<Configure>", lambda _: self.draw())
+        preview_bar = ttk.Frame(box)
+        preview_bar.pack(fill="x", pady=(5, 0))
+        ttk.Label(preview_bar, text="预览").pack(side="left")
+        for role, cursor in self.preview_roles.items():
+            ttk.Radiobutton(preview_bar, text=cursor.name, value=role, variable=self.preview_role,
+                            command=self.switch_preview).pack(side="left", padx=(6, 0))
+        self.text_outline = tk.BooleanVar(value=self.settings.text_outline)
+        toggle = ttk.Checkbutton(preview_bar, text="文本选择使用描边", variable=self.text_outline,
+                                 command=self.toggle_text_outline)
+        toggle.pack(side="right")
+        self.controls.append(toggle)
         for key, label, low, high, step, unit in (
             ("pointer_size", "光标大小", MIN_PERCENT, MAX_PERCENT, 5, "%"),
             ("bot_size", "Gork 大小", MIN_PERCENT, MAX_PERCENT, 5, "%"),
@@ -251,8 +270,21 @@ class Editor:
             fg = "#141819" if .299*r + .587*g + .114*b > 145 else "white"
             button.configure(fg=fg, bg=color, activebackground=color,
                              activeforeground=fg)
-        self.layout = Layout(CURSORS[0], self.settings, self.mask)
+        self.layout = Layout(self.preview_roles[self.preview_role.get()], self.settings, self.mask)
         self.draw()
+
+    def switch_preview(self):
+        if self.tick_id is not None:
+            self.root.after_cancel(self.tick_id)
+        self.motion = self.preview_motions[self.preview_role.get()]
+        self.step = 0
+        self.sync()
+        self.tick()
+
+    def toggle_text_outline(self):
+        self.settings = replace(self.settings, text_outline=self.text_outline.get())
+        self.preview_role.set("IBeam")
+        self.switch_preview()
 
     def hex_feedback(self):
         invalid = [label for key, label in COLOR_FIELDS if parse_hex(self.hex_fields[key][0].get()) is None]

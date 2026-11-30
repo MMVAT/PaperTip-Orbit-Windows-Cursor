@@ -120,6 +120,18 @@ class Animation:
         return Animation([self.frames[i] for i in chosen], sequence, self.rates)
 
 
+def read_motion(folder, role):
+    motion = Animation.read(folder / (SOURCES[role] + ".ani"))
+    if role == "IBeam":
+        # Soft-Pointer v4.2 thinking.ani has a character intro followed by
+        # two identical 28-step ellipsis cycles. Keep one complete cycle.
+        cycle = motion.sequence[21:49]
+        if len(cycle) != 28 or cycle != motion.sequence[49:77]:
+            raise ValueError("thinking.ani 与 Soft-Pointer v4.2 的三点循环不匹配。")
+        return Animation([motion.frames[i] for i in cycle], tuple(range(len(cycle))), motion.rates[21:49])
+    return motion
+
+
 def original_pointer_mask(frame):
     silhouette = frame.getchannel("A").point(lambda alpha: 255 if alpha >= 6 else 0)
     ImageDraw.floodfill(silhouette, (6, 7), 123)
@@ -216,13 +228,13 @@ def companion_layer(subject, mask, compact, edge_color, soft_edge=False, pixels=
     return result.resize((pixels, pixels), Image.Resampling.HAMMING)
 
 
-def compose(frame, glyph, mask, compact, white=False):
+def compose(frame, glyph, mask, compact, white=False, outline_percent=100):
     subject = color_companion(frame) if white else frame
     if not white and glyph is not None:
         subject = frame.convert("RGB").point(GRAPHITE_TINT)
         subject.putalpha(frame.getchannel("A"))
     result = companion_layer(subject, mask if glyph is not None else None, compact,
-                             GRAPHITE if white else PAPER, soft_edge=not white)
+                             GRAPHITE if white else PAPER, soft_edge=not white, outline_percent=outline_percent)
     if glyph is not None:
         result.alpha_composite(glyph)
     return result
@@ -271,12 +283,13 @@ def main():
     for cursor in CURSORS:
         name = Path(cursor.file).with_suffix(".ani").name
         files.append(name)
-        source = normal if cursor.role == "Arrow" else Animation.read(args.source / (SOURCES[cursor.role] + ".ani"))
-        glyph = main_glyph(cursor)
+        source = normal if cursor.role == "Arrow" else read_motion(args.source, cursor.role)
+        outline = 0 if cursor.role == "IBeam" else 100
+        glyph = main_glyph(cursor, outline_percent=outline)
         compact = cursor.role not in ("Arrow", "AppStarting", *BADGES)
-        frames = [compose(frame, glyph, mask, compact, args.white) for frame in source.frames]
+        frames = [compose(frame, glyph, mask, compact, args.white, outline) for frame in source.frames]
         motion = Animation(frames, source.sequence, source.rates)
-        if cursor.role not in ("AppStarting", "Wait"):
+        if cursor.role not in ("AppStarting", "Wait", "IBeam"):
             motion = motion.share_similar_frames(128 if cursor.role == "Arrow" else 18)
         (folder / "Cursors" / name).write_bytes(motion.encode(cursor.hotspot))
         if cursor.role in DEMO_ROLES:
