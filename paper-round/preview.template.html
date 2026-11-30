@@ -1,0 +1,134 @@
+<div id="paper-round-cursor-preview" lang="zh-CN">
+  <style>
+    #paper-round-cursor-preview {
+      --paper-large: url("__FIRST_LARGE__");
+      --paper-small: url("__FIRST_SMALL__");
+      --paper-pointer: var(--paper-small) 3 3, default;
+      container: papersample / inline-size;
+    }
+    #paper-round-cursor-preview .paper-display {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-radius: 12px;
+      overflow: hidden;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    }
+    #paper-round-cursor-preview .paper-surface {
+      padding: 15px 12px 13px;
+      min-width: 0;
+      cursor: var(--paper-pointer);
+    }
+    #paper-round-cursor-preview .paper-light { background: #f0f0ec; color: #49514f; }
+    #paper-round-cursor-preview .paper-dark { background: #282d2e; color: #d6dad5; }
+    #paper-round-cursor-preview .paper-blue { background: #65d8fe; color: #163d4a; }
+    #paper-round-cursor-preview .paper-heading {
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.5;
+      margin: 0 0 10px 4px;
+    }
+    #paper-round-cursor-preview .paper-pair {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.85fr);
+      align-items: end;
+    }
+    #paper-round-cursor-preview .paper-pair figure {
+      margin: 0;
+      display: grid;
+      justify-items: center;
+      align-items: center;
+      grid-template-rows: 80px auto;
+      gap: 4px;
+    }
+    #paper-round-cursor-preview .paper-glyph {
+      display: block;
+      aspect-ratio: 1;
+      background-position: center;
+      background-size: contain;
+      background-repeat: no-repeat;
+    }
+    #paper-round-cursor-preview .paper-large { width: min(80px, 100%); background-image: var(--paper-large); }
+    #paper-round-cursor-preview .paper-small { width: 32px; background-image: var(--paper-small); }
+    #paper-round-cursor-preview figcaption { font-size: 12px; line-height: 1.5; }
+    #paper-round-cursor-preview .viz-controls { margin-top: calc(var(--font-size-base) * .75); }
+    #paper-round-cursor-preview[data-wait="true"] .paper-glyph { animation: paper-round-spin 1.6s steps(24, end) infinite; }
+    #paper-round-cursor-preview[data-wait="true"] .paper-surface { animation: paper-round-native-wait 1.6s steps(1, end) infinite; }
+    @keyframes paper-round-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      #paper-round-cursor-preview[data-wait="true"] .paper-glyph,
+      #paper-round-cursor-preview[data-wait="true"] .paper-surface { animation: none; }
+    }
+    @container papersample (max-width: 520px) {
+      #paper-round-cursor-preview .paper-surface { padding: 10px 6px; }
+      #paper-round-cursor-preview .paper-heading { margin: 0 0 7px; text-align: center; }
+      #paper-round-cursor-preview .paper-pair { grid-template-columns: 1fr; gap: 9px; }
+      #paper-round-cursor-preview .paper-pair figure { grid-template-rows: auto auto; gap: 2px; }
+    }
+  </style>
+  <div class="paper-display" role="group" aria-label="同一光标在三种背景上的放大和原寸预览">
+    <section class="paper-surface paper-light" aria-label="浅色背景">
+      <h3 class="paper-heading">浅色背景</h3>
+      <div class="paper-pair">
+        <figure><span class="paper-glyph paper-large" aria-hidden="true"></span><figcaption>放大</figcaption></figure>
+        <figure><span class="paper-glyph paper-small" aria-hidden="true"></span><figcaption>原寸</figcaption></figure>
+      </div>
+    </section>
+    <section class="paper-surface paper-dark" aria-label="深色背景">
+      <h3 class="paper-heading">深色背景</h3>
+      <div class="paper-pair">
+        <figure><span class="paper-glyph paper-large" aria-hidden="true"></span><figcaption>放大</figcaption></figure>
+        <figure><span class="paper-glyph paper-small" aria-hidden="true"></span><figcaption>原寸</figcaption></figure>
+      </div>
+    </section>
+    <section class="paper-surface paper-blue" aria-label="参考图蓝底">
+      <h3 class="paper-heading">参考图蓝底</h3>
+      <div class="paper-pair">
+        <figure><span class="paper-glyph paper-large" aria-hidden="true"></span><figcaption>放大</figcaption></figure>
+        <figure><span class="paper-glyph paper-small" aria-hidden="true"></span><figcaption>原寸</figcaption></figure>
+      </div>
+    </section>
+  </div>
+  <div class="viz-controls">
+    <label class="form-label" for="paper-round-role">光标状态
+      <select class="form-select" id="paper-round-role">__CURSOR_OPTIONS__</select>
+    </label>
+  </div>
+  <script type="application/json" id="paper-round-assets">__CURSOR_DATA__</script>
+</div>
+<script>
+(() => {
+  const root = document.getElementById("paper-round-cursor-preview");
+  const assets = JSON.parse(document.getElementById("paper-round-assets").textContent);
+  const selector = document.getElementById("paper-round-role");
+  const image = source => 'url("' + source + '")';
+  const style = document.createElement("style");
+  const steps = assets.Wait.frames.map((source, i, frames) =>
+    (100 * i / frames.length).toFixed(5) + "%{cursor:" + image(source) + " 16 16,wait;}");
+  style.textContent = "@keyframes paper-round-native-wait{" + steps.join("") + "100%{cursor:" + image(assets.Wait.small) + " 16 16,wait;}}";
+  root.appendChild(style);
+  function render(role) {
+    if (!Object.prototype.hasOwnProperty.call(assets, role)) role = "Arrow";
+    const asset = assets[role];
+    selector.value = role;
+    root.style.setProperty("--paper-large", image(asset.large));
+    root.style.setProperty("--paper-small", image(asset.small));
+    root.style.setProperty("--paper-pointer", image(asset.small) + " " + asset.hotspot.join(" ") + ", default");
+    root.dataset.wait = String(role === "Wait");
+  }
+  function restore(snapshot) {
+    render(snapshot?.privateContent?.role ?? "Arrow");
+  }
+  restore(window.openai?.widgetState);
+  window.addEventListener("openai:set_globals", event => {
+    const globals = event.detail?.globals;
+    if (globals && "widgetState" in globals) restore(globals.widgetState);
+  });
+  selector.addEventListener("change", () => {
+    render(selector.value);
+    window.openai?.setWidgetState?.({
+      modelContent: { cursor: selector.selectedOptions[0].textContent },
+      privateContent: { role: selector.value }
+    })?.catch(() => {});
+  });
+})();
+</script>
