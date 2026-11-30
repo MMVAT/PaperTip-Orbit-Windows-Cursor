@@ -58,13 +58,13 @@ def bitmap(image):
     return header + colors + packed_mask
 
 
-def windows_cursor(art, hotspot, encode=bitmap):
-    directory = bytearray(struct.pack("<HHH", 0, 2, len(SIZES)))
+def windows_cursor(art, hotspot, encode=bitmap, sizes=SIZES, hotspot_grid=32, resample=Image.Resampling.LANCZOS):
+    directory = bytearray(struct.pack("<HHH", 0, 2, len(sizes)))
     bodies = []
-    offset = len(directory) + 16 * len(SIZES)
-    for size in SIZES:
-        body = encode(resize(art, size))
-        x, y = ((coord * size + 16) // 32 for coord in hotspot)
+    offset = len(directory) + 16 * len(sizes)
+    for size in sizes:
+        body = encode(art.resize((size, size), resample))
+        x, y = ((coord * size + hotspot_grid // 2) // hotspot_grid for coord in hotspot)
         directory.extend(struct.pack("<BBBBHHII", size, size, 0, 0, x, y, len(body), offset))
         bodies.append(body)
         offset += len(body)
@@ -83,18 +83,19 @@ def windows_animation(frames, hotspot):
     return chunk(b"RIFF", b"ACON" + chunk(b"anih", header) + chunk(b"LIST", b"fram" + icons))
 
 
-def installation_file():
-    files = [cursor.file for cursor in CURSORS]
-    registry_paths = ",".join("%10%\\Cursors\\PaperRound\\" + name for name in files)
+def installation_file(files=None, folder="PaperRound", scheme=SCHEME, provider="Paper Round"):
+    if files is None:
+        files = [cursor.file for cursor in CURSORS]
+    registry_paths = ",".join(f"%10%\\Cursors\\{folder}\\{name}" for name in files)
     lines = [
         "[Version]", 'Signature="$Windows NT$"', "Provider=%Provider%", "",
         "[DefaultInstall]", "CopyFiles=Paper.Files", "AddReg=Paper.Scheme", "",
-        "[DestinationDirs]", 'Paper.Files=10,"Cursors\\PaperRound"', "",
+        "[DestinationDirs]", f'Paper.Files=10,"Cursors\\{folder}"', "",
         "[SourceDisksNames]", "1=%DiskName%,,,", "",
         "[SourceDisksFiles]", *(name + "=1,Cursors" for name in files), "",
         "[Paper.Files]", *files, "", "[Paper.Scheme]",
         f'HKCU,"Control Panel\\Cursors\\Schemes",%SchemeName%,0x00020000,"{registry_paths}"', "",
-        "[Strings]", f'SchemeName="{SCHEME}"', 'DiskName="Paper Round"', 'Provider="Paper Round"', "",
+        "[Strings]", f'SchemeName="{scheme}"', f'DiskName="{provider}"', f'Provider="{provider}"', "",
     ]
     return b"\xff\xfe" + "\r\n".join(lines).encode("utf-16-le")
 
