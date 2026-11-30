@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from bisect import bisect_right
 from dataclasses import dataclass
 from itertools import accumulate
+from io import BytesIO
 from math import cos, dist, pi, sin
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -18,18 +19,19 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "paper-round"))
 from artwork import CURSORS, GRAPHITE, HELP, LOCATION, PAPER, PERSON, POINTER
-from build import chunk, installation_file, render, resize, windows_cursor
+from build import chunk, installation_file, png, render, resize, windows_cursor
 
 
 PRODUCT = "PaperTip Orbit Windows Cursor"
 SCHEME = "PaperTip-Gork"  # Stable Windows scheme name for existing installations.
 SOURCES = {
-    "Arrow": "normal-cycle", "Help": "curious", "AppStarting": "role-app-starting",
-    "Wait": "role-wait", "Crosshair": "searching", "IBeam": "thinking", "NWPen": "writing",
-    "No": "angry", "SizeNS": "listening", "SizeWE": "listening", "SizeNWSE": "curious",
-    "SizeNESW": "curious", "SizeAll": "dragging", "UpArrow": "waking",
-    "Hand": "happy", "Pin": "searching", "Person": "shy",
+    "Arrow": "normal-cycle", "Help": "role-help", "AppStarting": "role-app-starting",
+    "Wait": "role-wait", "Crosshair": "role-precision", "IBeam": "thinking", "NWPen": "role-pen",
+    "No": "role-unavailable", "SizeNS": "role-size-ns", "SizeWE": "role-size-we",
+    "SizeNWSE": "role-size-nwse", "SizeNESW": "role-size-nesw", "SizeAll": "role-move",
+    "UpArrow": "role-alternate", "Hand": "role-link", "Pin": "role-location", "Person": "role-person",
 }
+POINTER_MOTIONS = {"Arrow", "AppStarting", "IBeam"}
 BADGES = {"Help": HELP, "Pin": LOCATION, "Person": PERSON}
 DEMO_ROLES = ("Arrow", "Hand", "AppStarting", "Wait")
 # Map black to a near-black graphite while keeping the eyes white.
@@ -58,6 +60,11 @@ def frame_at_64(icon):
         raise ValueError("Missing 64 px cursor image")
     w, h, _, _, _, _, length, offset = entry
     dib = icon[offset:offset + length]
+    if dib.startswith(b"\x89PNG\r\n\x1a\n"):
+        with Image.open(BytesIO(dib)) as image:
+            if image.size != (w, h):
+                raise ValueError("Embedded PNG size disagrees with the CUR directory")
+            return image.convert("RGBA")
     if (w, h) != (64, 64) or struct.unpack_from("<IiiHHI", dib) != (40, w, h * 2, 1, 32, 0):
         raise ValueError("Expected the 64 px BGRA Soft-Pointer artwork")
     return Image.frombytes("RGBA", (w, h), dib[40:40 + w * h * 4], "raw", "BGRA", 0, -1)
@@ -86,10 +93,10 @@ class Animation:
             raise ValueError(f"Invalid frame sequence: {path}")
         return cls(frames, sequence, rates)
 
-    def encode(self, hotspot, hotspot_grid=32, sizes=(64, 48, 32)):
+    def encode(self, hotspot, hotspot_grid=32, sizes=(128, 96, 64, 48, 32)):
         steps = len(self.sequence)
         header = struct.pack("<9I", 36, len(self.frames), steps, 0, 0, 32, 1, self.rates[0], 3)
-        icons = b"".join(chunk(b"icon", windows_cursor(f, hotspot, sizes=sizes, hotspot_grid=hotspot_grid,
+        icons = b"".join(chunk(b"icon", windows_cursor(f, hotspot, encode=png, sizes=sizes, hotspot_grid=hotspot_grid,
                                                        resample=Image.Resampling.HAMMING)) for f in self.frames)
         return chunk(b"RIFF", b"ACON" + chunk(b"anih", header)
                      + chunk(b"rate", struct.pack(f"<{steps}I", *self.rates))
@@ -120,7 +127,44 @@ class Animation:
         return Animation([self.frames[i] for i in chosen], sequence, self.rates)
 
 
-def read_motion(folder, role):
+def default_motions():
+    local = Path(os.environ["LOCALAPPDATA"])
+    reference = local / "Microsoft/Windows/Cursors/PaperTip-Gork/Soft-Pointer/Motions"
+    if all((reference / (name + ".ani")).is_file() for name in SOURCES.values()):
+        return reference
+    return local / "GrokBot-CursorStudy-v2/v4.2/Soft-Pointer/Motions"
+
+
+def isolate_role_ball(frame):
+    # The study's role markers overlap the upper-left rim in a few poses.
+    # The opposite quadrant is clear. Recover the rim from its coverage in
+    # this same frame, keeping the original eyes and subpixel displacement.
+    alpha = frame.getchannel("A")
+    _, _, right, bottom = alpha.point(lambda a: 255 if a >= 96 else 0).getbbox()
+    def center(profile):
+        weights = [max(0, a - 6) for a in profile]
+        return sum((i + .5) * w for i, w in enumerate(weights)) / sum(weights)
+    cx = center(alpha.crop((0, bottom - 5, 64, bottom - 4)).tobytes())
+    cy = center(alpha.crop((right - 5, 0, right - 4, 64)).tobytes())
+    clean = alpha.copy()
+    for box, transform in (
+        ((0, 0, round(cx), 64), (-1, 0, 2*cx, 0, 1, 0)),
+        ((0, 0, 64, round(cy)), (1, 0, 0, 0, -1, 2*cy)),
+    ):
+        reflected = clean.transform(clean.size, Image.Transform.AFFINE, transform, Image.Resampling.BILINEAR)
+        clean.paste(reflected.crop(box), box)
+    spill = ImageChops.subtract(alpha, clean).point(lambda v: min(255, v * 4))
+    # The hand/person outlines are cool gray; the ball and eyes are neutral
+    # or warm. Remove residual marker ink inside their shared boundary.
+    marker_ink = ImageChops.subtract(frame.getchannel("B"), frame.getchannel("R")).point(
+        lambda v: 255 if v else 0)
+    spill = ImageChops.lighter(spill, marker_ink)
+    ball = Image.composite(Image.new("RGBA", frame.size, "black"), frame, spill)
+    ball.putalpha(ImageChops.darker(alpha, clean))
+    return ball
+
+
+def read_motion(folder, role, *, for_export=False):
     motion = Animation.read(folder / (SOURCES[role] + ".ani"))
     if role == "IBeam":
         # Soft-Pointer v4.2 thinking.ani has a character intro followed by
@@ -129,6 +173,10 @@ def read_motion(folder, role):
         if len(cycle) != 28 or cycle != motion.sequence[49:77]:
             raise ValueError("thinking.ani 与 Soft-Pointer v4.2 的三点循环不匹配。")
         return Animation([motion.frames[i] for i in cycle], tuple(range(len(cycle))), motion.rates[21:49])
+    if role not in POINTER_MOTIONS and role != "Wait":
+        motion.frames = [isolate_role_ball(frame) for frame in motion.frames]
+    if for_export and role not in ("AppStarting", "Wait"):
+        motion = motion.share_similar_frames(192 if role == "Arrow" else 18)
     return motion
 
 
@@ -179,47 +227,80 @@ def main_glyph(cursor, fill=PAPER, edge=GRAPHITE, size=64, outline_percent=100):
     return resize(render(art), size)
 
 
-def color_companion(frame, body=PAPER, eyes=GRAPHITE):
-    rgb = frame.convert("RGB")
+def source_chroma(rgb):
     red, green, blue = rgb.split()
     high = ImageChops.lighter(ImageChops.lighter(red, green), blue)
     low = ImageChops.darker(ImageChops.darker(red, green), blue)
-    # Invert the neutral body and eyes, blending into the original colored orbit.
-    color_mask = ImageChops.subtract(high, low).point(lambda value: min(255, value * 6))
-    inverted = ImageOps.colorize(rgb.convert("L"), black=body, white=eyes)
-    subject = Image.composite(rgb, inverted, color_mask)
-    subject.putalpha(frame.getchannel("A"))
-    return subject
+    return ImageChops.subtract(high, low)
 
 
-def companion_layer(subject, mask, compact, edge_color, soft_edge=False, pixels=64, outline_percent=100):
+def companion_layer(frame, mask, compact, edge_color, soft_edge=False, pixels=64, outline_percent=100,
+                    centered=False, colors=None):
     # Reconstruct coverage before placing a round stroke. A max filter on
     # the small final bitmap gives diagonal edges a visibly square shoulder.
-    scale = 4
+    scale = 6
     side, position = 64, (0, 0)
+    rgb = frame.convert("RGB")
+    chroma = source_chroma(rgb)
+    coverage = frame.getchannel("A")
     if mask is not None:
-        subject.putalpha(ImageChops.subtract(subject.getchannel("A"), mask))
+        coverage = ImageChops.subtract(coverage, mask)
+    if colors is not None:
+        tinted = ImageOps.colorize(rgb.convert("L"), black=colors[0], white=colors[1])
+    else:
+        tinted = rgb if centered else rgb.point(GRAPHITE_TINT)
+    color_mask = chroma.point(lambda v: min(255, v * 6))
+    subject = Image.composite(rgb, tinted, color_mask)
+    subject.putalpha(coverage)
+    if not centered:
         side = 43 if compact else 37
         position = (26, 25) if compact else (2, 24)
-    subject = subject.resize((side * scale, side * scale), Image.Resampling.BICUBIC)
-    smoothed = subject.convert("RGBa").filter(ImageFilter.GaussianBlur(.35 * side * scale / 64)).convert("RGBA")
+    target = (side * scale, side * scale)
+    soften = ImageFilter.GaussianBlur(.35 * side * scale / 64)
+    subject = subject.resize(target, Image.Resampling.BICUBIC)
+    smoothed = subject.convert("RGBa").filter(soften).convert("RGBA")
     alpha = smoothed.getchannel("A")
     subject = Image.composite(subject, smoothed, subject.getchannel("A"))
     # Anchor the fully transparent/opaque endpoints after interpolation.
-    alpha = alpha.point(lambda a: max(0, min(255, round((a - 3) * 255 / 249))))
+    coverage_lut = [max(0, min(255, round((a - 3) * 255 / 249))) for a in range(256)]
+    alpha = alpha.point(coverage_lut)
     subject.putalpha(alpha)
     if outline_percent:
-        outline = alpha
+        body_alpha = alpha
+        # Measure color on the original artwork: the user can choose a
+        # saturated color for the body and it must still receive its stroke.
+        if ImageChops.multiply(chroma, coverage).getextrema()[1] > 32:
+            neutral = chroma.point(lambda v: max(0, min(255, (32 - v) * 16)))
+            body = ImageChops.multiply(coverage, neutral)
+            # The reference body is black. Connect the stroke to solid ink,
+            # not to near-neutral resampling specks along a translucent trail.
+            dark = rgb.convert("L").point(lambda v: 255 if v < 35 else 0)
+            core = ImageChops.multiply(body, dark).point(lambda v: 255 if v >= 160 else 0)
+            core = core.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(7))
+            body = ImageChops.multiply(body, core).resize(target, Image.Resampling.BICUBIC)
+            body_alpha = ImageChops.darker(alpha, body.filter(soften).point(coverage_lut))
+        outline = body_alpha
+        interior = alpha
         radius = scale * (1.0 if soft_edge else 1.25) * outline_percent / 100
         for step in range(16):
             angle = 2 * pi * step / 16
             shift = (1, 0, radius*cos(angle), 0, 1, radius*sin(angle))
-            sample = alpha.transform(alpha.size, Image.Transform.AFFINE, shift, Image.Resampling.BILINEAR)
+            sample = body_alpha.transform(target, Image.Transform.AFFINE, shift, Image.Resampling.BILINEAR)
             outline = ImageChops.lighter(outline, sample)
+            if body_alpha is not alpha:
+                sample = alpha.transform(target, Image.Transform.AFFINE, shift, Image.Resampling.BILINEAR)
+            interior = ImageChops.darker(interior, sample)
         if soft_edge:
             outline = outline.point(lambda a: round(a * .54))
         edge = Image.new("RGBA", subject.size, edge_color)
         edge.putalpha(outline)
+        # Carry a little of the chosen ink inside the contour, so the
+        # antialiased fill cannot wash out a subpixel stroke at desktop size.
+        if body_alpha is alpha:
+            subject.putalpha(Image.blend(alpha, interior, .38))
+        else:
+            inset = ImageChops.darker(body_alpha, ImageChops.subtract(alpha, interior))
+            subject.putalpha(ImageChops.subtract(alpha, inset.point(lambda v: round(.38 * v))))
         edge.alpha_composite(subject)
         subject = edge
     result = Image.new("RGBA", (64 * scale, 64 * scale))
@@ -228,13 +309,11 @@ def companion_layer(subject, mask, compact, edge_color, soft_edge=False, pixels=
     return result.resize((pixels, pixels), Image.Resampling.HAMMING)
 
 
-def compose(frame, glyph, mask, compact, white=False, outline_percent=100):
-    subject = color_companion(frame) if white else frame
-    if not white and glyph is not None:
-        subject = frame.convert("RGB").point(GRAPHITE_TINT)
-        subject.putalpha(frame.getchannel("A"))
-    result = companion_layer(subject, mask if glyph is not None else None, compact,
-                             GRAPHITE if white else PAPER, soft_edge=not white, outline_percent=outline_percent)
+def compose(frame, glyph, mask, compact, white=False, outline_percent=100, pixels=64):
+    result = companion_layer(frame, mask if glyph is not None else None, compact,
+                             GRAPHITE if white else PAPER, soft_edge=not white,
+                             outline_percent=outline_percent, pixels=pixels, centered=glyph is None,
+                             colors=(PAPER, GRAPHITE) if white else None)
     if glyph is not None:
         result.alpha_composite(glyph)
     return result
@@ -267,7 +346,7 @@ def demo(animations, path):
 
 
 def main():
-    default_source = Path(os.environ["LOCALAPPDATA"]) / "GrokBot-CursorStudy-v2/v4.2/Soft-Pointer/Motions"
+    default_source = default_motions()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=default_source)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
@@ -276,21 +355,20 @@ def main():
     scheme = SCHEME + "-White" if args.white else SCHEME
     folder = args.output / scheme
     (folder / "Cursors").mkdir(parents=True, exist_ok=True)
-    normal = Animation.read(args.source / "normal-cycle.ani")
-    mask = original_pointer_mask(normal.frames[0])
     demo_animations = {}
     files = []
     for cursor in CURSORS:
         name = Path(cursor.file).with_suffix(".ani").name
         files.append(name)
-        source = normal if cursor.role == "Arrow" else read_motion(args.source, cursor.role)
+        source = read_motion(args.source, cursor.role, for_export=True)
+        if cursor.role == "Arrow":
+            mask = original_pointer_mask(source.frames[0])
+        marker = mask if cursor.role in POINTER_MOTIONS else None
         outline = 0 if cursor.role == "IBeam" else 100
-        glyph = main_glyph(cursor, outline_percent=outline)
+        glyph = main_glyph(cursor, size=128, outline_percent=outline)
         compact = cursor.role not in ("Arrow", "AppStarting", *BADGES)
-        frames = [compose(frame, glyph, mask, compact, args.white, outline) for frame in source.frames]
+        frames = [compose(frame, glyph, marker, compact, args.white, outline, pixels=128) for frame in source.frames]
         motion = Animation(frames, source.sequence, source.rates)
-        if cursor.role not in ("AppStarting", "Wait", "IBeam"):
-            motion = motion.share_similar_frames(128 if cursor.role == "Arrow" else 18)
         (folder / "Cursors" / name).write_bytes(motion.encode(cursor.hotspot))
         if cursor.role in DEMO_ROLES:
             demo_animations[cursor.role] = motion
@@ -301,7 +379,7 @@ def main():
         "2. 右键 Install.inf，选择“安装”。Windows 11 可先点“显示更多选项”。\n"
         f"3. 按 Win + R，输入 main.cpl。在“指针”页选择 {scheme}，点击“应用”。\n"
         "4. 想换回纸白版，在同一处选回之前使用的方案。\n\n"
-        "本版含 17 种动态指针，每种内含 32、48、64 像素三档。原版 PaperTip 调整工具适用于纸白方案。\n"
+        "本版含 17 种动态指针，每种内含 32、48、64、96、128 像素五档。\n"
         "角色动作来自本机 Grok Bot Study v4.2 / Soft-Pointer。不同操作搭配不同表情。\n"
         "参考 https://github.com/blessonism/grok-icon-study ，素材归 xAI / 相应权利人所有，仅供个人学习试用。\n",
         encoding="utf-8-sig")

@@ -65,7 +65,7 @@ def windows_cursor(art, hotspot, encode=bitmap, sizes=SIZES, hotspot_grid=32, re
     for size in sizes:
         body = encode(art.resize((size, size), resample))
         x, y = ((coord * size + hotspot_grid // 2) // hotspot_grid for coord in hotspot)
-        directory.extend(struct.pack("<BBBBHHII", size, size, 0, 0, x, y, len(body), offset))
+        directory.extend(struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, x, y, len(body), offset))
         bodies.append(body)
         offset += len(body)
     return bytes(directory) + b"".join(bodies)

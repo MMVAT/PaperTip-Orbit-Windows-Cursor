@@ -1,5 +1,6 @@
 """Windows editor for PaperTip and Gork's separate sizes and palettes."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -14,15 +15,15 @@ from tkinter import colorchooser, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from compose import (Animation, BADGES, CURSORS, GRAPHITE, PAPER, PRODUCT, SOURCES, color_companion,
-                     companion_layer, main_glyph, original_pointer_mask, read_motion, resize)
+from compose import (Animation, BADGES, CURSORS, GRAPHITE, PAPER, POINTER_MOTIONS, PRODUCT,
+                     companion_layer, default_motions, main_glyph, original_pointer_mask, read_motion)
 from check_scheme import check_scheme
 from customize import MAX_PERCENT, MIN_PERCENT, activate, canvas_size, scheme_files
 
 
 NAME = "PaperTip-Gork · 自定义"
 LOCAL = Path(os.environ["LOCALAPPDATA"])
-MOTIONS = LOCAL / "GrokBot-CursorStudy-v2/v4.2/Soft-Pointer/Motions"
+MOTIONS = default_motions()
 LIBRARY = LOCAL / "Microsoft/Windows/Cursors/PaperTip-Gork"
 OFFSET_LIMIT = 8  # Logical pixels, before Windows display scaling.
 MAX_OUTLINE = 200
@@ -86,6 +87,19 @@ def last_settings():
         return Settings()
 
 
+def desktop_pixels(base):
+    user32 = ctypes.windll.user32
+    context = user32.SetThreadDpiAwarenessContext
+    context.argtypes = [ctypes.c_void_p]
+    context.restype = ctypes.c_void_p
+    previous = context(-2)  # SYSTEM_AWARE, including when called from a build worker.
+    try:
+        return min(256, (base * user32.GetDpiForSystem() + 48) // 96)
+    finally:
+        if previous:
+            context(previous)
+
+
 class Layout:
     def __init__(self, cursor, settings, mask):
         self.settings = settings
@@ -93,10 +107,10 @@ class Layout:
         self.bot_pixels = round(64 * settings.bot_size / 100)
         glyph_pixels = round(64 * settings.pointer_size / 100)
         self.compact = cursor.role not in ("Arrow", "AppStarting", *BADGES)
-        self.mask = None if cursor.role == "Wait" else mask
+        self.mask = mask if cursor.role in POINTER_MOTIONS else None
         use_outline = cursor.role != "IBeam" or settings.text_outline
         self.bot_outline = settings.bot_outline if use_outline else 0
-        self.glyph = main_glyph(cursor, settings.pointer_fill, settings.pointer_edge, glyph_pixels,
+        self.glyph = main_glyph(cursor, settings.pointer_fill, settings.pointer_edge, 2 * glyph_pixels,
                                 outline_percent=settings.pointer_outline if use_outline else 0)
         # The two transparent layers share an anchor just under the notch (or
         # near the working glyph). Scaling one layer around it keeps both in bounds.
@@ -118,17 +132,19 @@ class Layout:
 
     def frame(self, source):
         s = self.settings
-        subject = color_companion(source, s.bot_fill, s.eyes)
-        bot = companion_layer(subject, self.mask, self.compact, s.bot_edge, pixels=self.bot_pixels,
-                              outline_percent=self.bot_outline)
-        result = Image.new("RGBA", (self.grid, self.grid))
-        result.alpha_composite(bot, self.bot_xy)
+        bot = companion_layer(source, self.mask, self.compact, s.bot_edge, pixels=2 * self.bot_pixels,
+                              outline_percent=self.bot_outline, centered=self.glyph is None,
+                              colors=(s.bot_fill, s.eyes))
+        result = Image.new("RGBA", (2 * self.grid, 2 * self.grid))
+        result.alpha_composite(bot, tuple(2 * v for v in self.bot_xy))
         if self.glyph is not None:
-            result.alpha_composite(self.glyph, self.glyph_xy)
+            result.alpha_composite(self.glyph, tuple(2 * v for v in self.glyph_xy))
         return result
 
 
-def make_variant(settings, progress, source=MOTIONS, library=LIBRARY):
+def make_variant(settings, progress, source=MOTIONS, library=LIBRARY, native_pixels=None):
+    native_pixels = native_pixels or desktop_pixels(settings.base)
+    sizes = tuple(sorted({32, 48, 64, 96, 128, settings.base, native_pixels, 2 * settings.base}, reverse=True))
     library.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=library) as tmp:
         stage = Path(tmp) / "scheme"
@@ -136,22 +152,14 @@ def make_variant(settings, progress, source=MOTIONS, library=LIBRARY):
         saved = json.dumps(asdict(settings), sort_keys=True).encode()
         (stage / "settings.json").write_bytes(saved)
         digest = hashlib.sha256(saved)
-        selected = {}
         names = []
         for idx, cursor in enumerate(CURSORS, start=1):
             progress(f"正在生成 {idx}/17 · {cursor.name}")
-            motion_name = SOURCES[cursor.role]
-            if motion_name not in selected:
-                original = read_motion(source, cursor.role)
-                if cursor.role == "Arrow":
-                    mask = original_pointer_mask(original.frames[0])
-                if cursor.role not in ("AppStarting", "Wait", "IBeam"):
-                    original = original.share_similar_frames(128 if cursor.role == "Arrow" else 18)
-                selected[motion_name] = original
-            motion = selected[motion_name]
+            motion = read_motion(source, cursor.role, for_export=True)
+            if cursor.role == "Arrow":
+                mask = original_pointer_mask(motion.frames[0])
             layout = Layout(cursor, settings, mask)
             animation = Animation([layout.frame(frame) for frame in motion.frames], motion.sequence, motion.rates)
-            sizes = tuple(sorted({32, 48, 64, settings.base}, reverse=True))
             content = animation.encode(layout.hotspot, layout.grid, sizes=sizes)
             filename = Path(cursor.file).with_suffix(".ani").name
             (stage / filename).write_bytes(content)
@@ -159,7 +167,7 @@ def make_variant(settings, progress, source=MOTIONS, library=LIBRARY):
             names.append(filename)
         progress("正在验证 17 个光标能否同时加载…")
         check_scheme(stage)
-        check_scheme(stage, pixels=settings.base)
+        check_scheme(stage, pixels=native_pixels)
         folder = library / ("custom-" + digest.hexdigest()[:20])
         try:
             stage.rename(folder)
@@ -172,6 +180,7 @@ def make_variant(settings, progress, source=MOTIONS, library=LIBRARY):
 class Editor:
     def __init__(self, root):
         self.root = root
+        self.view_scale = root.winfo_fpixels("1i") / 96
         root.title(f"{PRODUCT} · 光标调节器")
         self.settings = last_settings()
         self.preview_roles = {c.role: c for c in CURSORS if c.role in ("Arrow", "IBeam")}
@@ -189,7 +198,8 @@ class Editor:
         self.tick_id = None
         box = ttk.Frame(root, padding=16)
         box.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(box, width=520, height=182, highlightthickness=0)
+        self.canvas = tk.Canvas(box, width=round(520 * self.view_scale),
+                                height=round(182 * self.view_scale), highlightthickness=0)
         self.canvas.pack(fill="x")
         self.canvas.bind("<Configure>", lambda _: self.draw())
         preview_bar = ttk.Frame(box)
@@ -336,18 +346,21 @@ class Editor:
         if not hasattr(self, "layout"):
             return
         frame = self.layout.frame(self.motion.frames[self.motion.sequence[self.step]])
-        self.tiles = [ImageTk.PhotoImage(resize(frame, n)) for n in (self.settings.base * 2, self.settings.base)]
+        actual = round(self.settings.base * self.view_scale)
+        self.tiles = [ImageTk.PhotoImage(frame.resize((n, n), Image.Resampling.HAMMING))
+                      for n in (actual * 2, actual)]
         c = self.canvas
-        w = max(520, c.winfo_width())
+        w = max(round(520 * self.view_scale), c.winfo_width())
         c.delete("all")
         for i, (bg, fg) in enumerate((("#F1F1EA", "#353B3D"), ("#282D30", "#E0E4DF"))):
             x = i*w/2
-            c.create_rectangle(x, 0, x+w/2, 182, fill=bg, outline="")
+            c.create_rectangle(x, 0, x+w/2, 182 * self.view_scale, fill=bg, outline="")
             cx, cy = self.layout.preview_center
             for tile, column, scale in zip(self.tiles, (.16, .37), (1, .5)):
-                c.create_image(x+w*column-cx*scale, 81-cy*scale, anchor="nw", image=tile)
-            c.create_text(x+w*.16, 170, text="2×", fill=fg)
-            c.create_text(x+w*.37, 170, text="原寸", fill=fg)
+                c.create_image(x+w*column-cx*scale*self.view_scale, (81-cy*scale)*self.view_scale,
+                               anchor="nw", image=tile)
+            c.create_text(x+w*.16, 170*self.view_scale, text="2×", fill=fg)
+            c.create_text(x+w*.37, 170*self.view_scale, text="原寸", fill=fg)
 
     def tick(self):
         self.draw()
@@ -370,8 +383,9 @@ class Editor:
         settings = self.settings
         def work():
             try:
-                paths = make_variant(settings, lambda text: self.events.put(("progress", text)))
-                activate(NAME, paths, save=True, base_size=settings.base)
+                pixels = desktop_pixels(settings.base)
+                paths = make_variant(settings, lambda text: self.events.put(("progress", text)), native_pixels=pixels)
+                activate(NAME, paths, save=True, base_size=settings.base, native_pixels=pixels)
                 self.events.put(("done", f"已应用「{NAME}」。"))
             except Exception as exc:
                 self.events.put(("error", str(exc)))
@@ -403,6 +417,7 @@ class Editor:
 
 
 if __name__ == "__main__":
+    ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
     try:
         Editor(root)

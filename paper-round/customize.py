@@ -86,7 +86,7 @@ def make_variant(percent, fill, edge):
     return paths
 
 
-def refresh(person, base_size, resize_system=False):
+def refresh(person, base_size, resize_system=False, native_paths=None, native_pixels=None):
     api = ctypes.WinDLL("user32", use_last_error=True)
     api.SystemParametersInfoW.argtypes = [win.UINT, win.UINT, win.LPVOID, win.UINT]
     if resize_system:
@@ -97,16 +97,21 @@ def refresh(person, base_size, resize_system=False):
     if not api.SystemParametersInfoW(0x57, 0, None, 2):  # SPI_SETCURSORS
         raise ctypes.WinError(ctypes.get_last_error())
     # Windows can retain its stock person cursor after reloading the scheme.
-    if person and person.is_file():
+    if native_paths or (person and person.is_file()):
         api.LoadImageW.argtypes = [win.HANDLE, win.LPCWSTR, win.UINT, ctypes.c_int, ctypes.c_int, win.UINT]
         api.LoadImageW.restype = win.HANDLE
         api.SetSystemCursor.argtypes = [win.HANDLE, win.DWORD]
         # LR_DEFAULTSIZE can use a 32px metric even for a larger pointer.
         api.GetDpiForSystem.restype = win.UINT
-        pixels = (base_size * api.GetDpiForSystem() + 48) // 96
-        handle = api.LoadImageW(None, str(person), 2, pixels, pixels, 0x10)
-        if not handle or not api.SetSystemCursor(handle, 32672):
-            raise ctypes.WinError(ctypes.get_last_error())
+        pixels = native_pixels or (base_size * api.GetDpiForSystem() + 48) // 96
+        # OCR_* system cursor IDs in the same order as the Windows scheme.
+        ids = (32512, 32651, 32650, 32514, 32515, 32513, 32631, 32648, 32645,
+               32644, 32642, 32643, 32646, 32516, 32649, 32671, 32672)
+        entries = zip(native_paths, ids, strict=True) if native_paths else [(person, 32672)]
+        for path, cursor_id in entries:
+            handle = api.LoadImageW(None, str(path), 2, pixels, pixels, 0x10)
+            if not handle or not api.SetSystemCursor(handle, cursor_id):
+                raise ctypes.WinError(ctypes.get_last_error())
 
 
 def read_value(key, name):
@@ -116,7 +121,7 @@ def read_value(key, name):
         return None
 
 
-def activate(name, paths, save=False, base_size=32):
+def activate(name, paths, save=False, base_size=32, native_pixels=None):
     if len(paths) != len(CURSORS) or not all(path.is_file() for path in paths):
         raise ValueError("光标文件不完整。")
     access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
@@ -135,7 +140,7 @@ def activate(name, paths, save=False, base_size=32):
                 previous = read_value(key, label)
                 winreg.SetValueEx(key, label, 0, kind, value)
                 before.append((key, label, previous))
-            refresh(paths[-1], base_size, old_size != base_size)
+            refresh(paths[-1], base_size, old_size != base_size, paths if native_pixels else None, native_pixels)
         except Exception:
             for key, label, previous in reversed(before):
                 if previous is None:
