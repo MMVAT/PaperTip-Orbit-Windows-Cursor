@@ -50,24 +50,26 @@ def chunks(data):
         pos = end + length % 2
 
 
-def frame_at_64(icon):
+def cursor_frame(icon, size):
     reserved, kind, count = struct.unpack_from("<3H", icon)
     if reserved != 0 or kind != 2:
         raise ValueError("Expected an embedded CUR")
     entries = [struct.unpack_from("<4B2H2I", icon, 6 + i * 16) for i in range(count)]
-    entry = next((entry for entry in entries if entry[:2] == (64, 64)), None)
+    if size is None:
+        size = max(width or 256 for width, height, *_ in entries if width == height)
+    entry = next((entry for entry in entries if entry[:2] == (size % 256, size % 256)), None)
     if entry is None:
-        raise ValueError("Missing 64 px cursor image")
-    w, h, _, _, _, _, length, offset = entry
+        raise ValueError(f"Missing {size} px cursor image")
+    _, _, _, _, _, _, length, offset = entry
     dib = icon[offset:offset + length]
     if dib.startswith(b"\x89PNG\r\n\x1a\n"):
         with Image.open(BytesIO(dib)) as image:
-            if image.size != (w, h):
+            if image.size != (size, size):
                 raise ValueError("Embedded PNG size disagrees with the CUR directory")
             return image.convert("RGBA")
-    if (w, h) != (64, 64) or struct.unpack_from("<IiiHHI", dib) != (40, w, h * 2, 1, 32, 0):
-        raise ValueError("Expected the 64 px BGRA Soft-Pointer artwork")
-    return Image.frombytes("RGBA", (w, h), dib[40:40 + w * h * 4], "raw", "BGRA", 0, -1)
+    if struct.unpack_from("<IiiHHI", dib) != (40, size, size * 2, 1, 32, 0):
+        raise ValueError(f"Expected {size} px BGRA cursor artwork")
+    return Image.frombytes("RGBA", (size, size), dib[40:40 + size * size * 4], "raw", "BGRA", 0, -1)
 
 
 @dataclass
@@ -77,7 +79,7 @@ class Animation:
     rates: tuple
 
     @classmethod
-    def read(cls, path):
+    def read(cls, path, size=64):
         data = path.read_bytes()
         if data[:4] != b"RIFF" or data[8:12] != b"ACON":
             raise ValueError(f"Invalid ANI: {path}")
@@ -86,7 +88,7 @@ class Animation:
         listing = parts[b"LIST"]
         if listing[:4] != b"fram":
             raise ValueError(f"Missing frames: {path}")
-        frames = [frame_at_64(body) for tag, body in chunks(listing[4:]) if tag == b"icon"]
+        frames = [cursor_frame(body, size) for tag, body in chunks(listing[4:]) if tag == b"icon"]
         sequence = struct.unpack(f"<{steps}I", parts[b"seq "]) if b"seq " in parts else tuple(range(count))
         rates = struct.unpack(f"<{steps}I", parts[b"rate"]) if b"rate" in parts else (default_rate,) * steps
         if len(frames) != count or len(sequence) != steps or max(sequence) >= count or min(rates) < 1:
